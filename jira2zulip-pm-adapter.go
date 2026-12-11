@@ -1,216 +1,324 @@
 package main
 
 import (
-    "encoding/json"
-    "fmt"
-    "io"
-    "log"
-    "net/http"
-    "regexp"
-    "strings"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+	"time"
 )
 
-// Конфигурация Zulip
-const (
-    ZULIP_API_URL   = "https://chat.youorg-zulip.tld/api/v1/messages" // Базовый URL для ZULIP API
-    ZULIP_BOT_EMAIL = "jira-bot@chat.youorg-zulip.tld"                // Имя пользователя для JIRA-bot в Вашем ZULIP
-    ZULIP_API_KEY   = "<PASTE_YOUR_ZULIP_API_KEY_HERE>"               // API-ключ для ZULIP бота
-)
+// Конфигурация читается из переменных окружения (см. README).
+type config struct {
+	ZulipAPIURL      string // ZULIP_API_URL, например https://chat.youorg-zulip.tld/api/v1/messages
+	ZulipBotEmail    string // ZULIP_BOT_EMAIL
+	ZulipAPIKey      string // ZULIP_API_KEY
+	ZulipEmailDomain string // ZULIP_EMAIL_DOMAIN, например ad.youorg.tld
+	JiraURL          string // JIRA_URL, например https://jira.youorg.tld
+	JiraUsername     string // JIRA_USERNAME (нужен только если вебхук не содержит issue.key)
+	JiraPassword     string // JIRA_PASSWORD
+	WebhookSecret    string // WEBHOOK_SECRET (необязателен, но настоятельно рекомендуется)
+	ListenAddr       string // LISTEN_ADDR, по умолчанию :5000
+}
 
-// Конфигурация JIRA
-const (
-    JIRA_API_URL  = "https://jira.youorg.tld/rest/api/2/issue/" // Базовый URL для JIRA API
-    JIRA_USERNAME = "tech-jira-user"                            // Имя пользователя для JIRA
-    JIRA_PASSWORD = "<PASTE_YOUR_JIRA_PASS_HERE>"               // Пароль для JIRA
-)
+func loadConfig() (config, error) {
+	c := config{
+		ZulipAPIURL:      os.Getenv("ZULIP_API_URL"),
+		ZulipBotEmail:    os.Getenv("ZULIP_BOT_EMAIL"),
+		ZulipAPIKey:      os.Getenv("ZULIP_API_KEY"),
+		ZulipEmailDomain: os.Getenv("ZULIP_EMAIL_DOMAIN"),
+		JiraURL:          strings.TrimRight(os.Getenv("JIRA_URL"), "/"),
+		JiraUsername:     os.Getenv("JIRA_USERNAME"),
+		JiraPassword:     os.Getenv("JIRA_PASSWORD"),
+		WebhookSecret:    os.Getenv("WEBHOOK_SECRET"),
+		ListenAddr:       os.Getenv("LISTEN_ADDR"),
+	}
+	if c.ListenAddr == "" {
+		c.ListenAddr = ":5000"
+	}
+	var missing []string
+	for name, val := range map[string]string{
+		"ZULIP_API_URL":      c.ZulipAPIURL,
+		"ZULIP_BOT_EMAIL":    c.ZulipBotEmail,
+		"ZULIP_API_KEY":      c.ZulipAPIKey,
+		"ZULIP_EMAIL_DOMAIN": c.ZulipEmailDomain,
+		"JIRA_URL":           c.JiraURL,
+	} {
+		if val == "" {
+			missing = append(missing, name)
+		}
+	}
+	if len(missing) > 0 {
+		return c, fmt.Errorf("не заданы обязательные переменные окружения: %s", strings.Join(missing, ", "))
+	}
+	return c, nil
+}
+
+type app struct {
+	cfg    config
+	client *http.Client
+}
+
+// maxWebhookBody ограничивает размер тела вебхука.
+const maxWebhookBody = 1 << 20 // 1 MiB
+
+// Формат вебхука JIRA, используются только нужные поля.
+type webhookPayload struct {
+	Issue *struct {
+		Key string `json:"key"`
+	} `json:"issue"`
+	Comment *struct {
+		Self   string `json:"self"`
+		Body   string `json:"body"`
+		Author struct {
+			Name string `json:"name"`
+		} `json:"author"`
+	} `json:"comment"`
+}
 
 // Функция для отправки сообщения в Zulip
-func sendToZulip(toUsername, content string) bool {
-    data := fmt.Sprintf("type=private&to=%s@ad.youorg.tld&content=%s", toUsername, content)
-    log.Printf("Отправляем данные в Zulip: %s", data)
+func (a *app) sendToZulip(toUsername, content string) error {
+	form := url.Values{}
+	form.Set("type", "private")
+	form.Set("to", toUsername+"@"+a.cfg.ZulipEmailDomain)
+	form.Set("content", content)
 
-    req, err := http.NewRequest("POST", ZULIP_API_URL, strings.NewReader(data))
-    if err != nil {
-        log.Printf("Ошибка при создании запроса к Zulip: %v\n", err)
-        return false
-    }
+	req, err := http.NewRequest(http.MethodPost, a.cfg.ZulipAPIURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return fmt.Errorf("ошибка при создании запроса к Zulip: %w", err)
+	}
+	req.SetBasicAuth(a.cfg.ZulipBotEmail, a.cfg.ZulipAPIKey)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-    req.SetBasicAuth(ZULIP_BOT_EMAIL, ZULIP_API_KEY)
-    req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return fmt.Errorf("ошибка при отправке запроса в Zulip: %w", err)
+	}
+	defer resp.Body.Close()
 
-    resp, err := http.DefaultClient.Do(req)
-    if err != nil {
-        log.Printf("Ошибка при отправке запроса в Zulip: %v\n", err)
-        return false
-    }
-    defer resp.Body.Close()
-
-    body, err := io.ReadAll(resp.Body)
-    if err != nil {
-        log.Printf("Ошибка при чтении ответа от Zulip: %v\n", err)
-        return false
-    }
-
-    log.Printf("Ответ от Zulip: %s", body)
-
-    if resp.StatusCode != http.StatusOK {
-        log.Printf("Ошибка отправки сообщения в Zulip: %s\n", resp.Status)
-        return false
-    }
-
-    return true
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fmt.Errorf("ошибка при чтении ответа от Zulip: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("Zulip вернул %s: %s", resp.Status, strings.TrimSpace(string(body)))
+	}
+	return nil
 }
+
+var issueIDRe = regexp.MustCompile(`/issue/(\d+)`)
 
 // Функция для извлечения ID задачи из URL комментария
 func extractIssueID(issueURL string) (string, error) {
-    re := regexp.MustCompile(`/issue/(\d+)`)
-    matches := re.FindStringSubmatch(issueURL)
-    if len(matches) < 2 {
-        return "", fmt.Errorf("не удалось извлечь ID задачи из URL")
-    }
-    return matches[1], nil
+	matches := issueIDRe.FindStringSubmatch(issueURL)
+	if len(matches) < 2 {
+		return "", fmt.Errorf("не удалось извлечь ID задачи из URL")
+	}
+	return matches[1], nil
 }
 
 // Функция для извлечения ключа задачи из JIRA API
-func fetchIssueKey(issueID string) (string, error) {
-    url := JIRA_API_URL + issueID
+func (a *app) fetchIssueKey(issueID string) (string, error) {
+	if a.cfg.JiraUsername == "" || a.cfg.JiraPassword == "" {
+		return "", fmt.Errorf("в вебхуке нет issue.key, а JIRA_USERNAME/JIRA_PASSWORD не заданы")
+	}
 
-    req, err := http.NewRequest("GET", url, nil)
-    if err != nil {
-        return "", fmt.Errorf("ошибка при создании запроса к JIRA: %v", err)
-    }
+	req, err := http.NewRequest(http.MethodGet, a.cfg.JiraURL+"/rest/api/2/issue/"+url.PathEscape(issueID), nil)
+	if err != nil {
+		return "", fmt.Errorf("ошибка при создании запроса к JIRA: %w", err)
+	}
+	req.SetBasicAuth(a.cfg.JiraUsername, a.cfg.JiraPassword)
 
-    req.SetBasicAuth(JIRA_USERNAME, JIRA_PASSWORD)
+	resp, err := a.client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("ошибка при отправке запроса к JIRA: %w", err)
+	}
+	defer resp.Body.Close()
 
-    resp, err := http.DefaultClient.Do(req)
-    if err != nil {
-        return "", fmt.Errorf("ошибка при отправке запроса к JIRA: %v", err)
-    }
-    defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("не удалось получить данные задачи, статус: %s", resp.Status)
+	}
 
-    if resp.StatusCode != http.StatusOK {
-        return "", fmt.Errorf("не удалось получить данные задачи, статус: %s", resp.Status)
-    }
-
-    body, err := io.ReadAll(resp.Body)
-    if err != nil {
-        return "", fmt.Errorf("ошибка чтения ответа от JIRA: %v", err)
-    }
-
-    var issueData map[string]interface{}
-    if err := json.Unmarshal(body, &issueData); err != nil {
-        return "", fmt.Errorf("ошибка разбора JSON-ответа от JIRA: %v", err)
-    }
-
-    issueKey, ok := issueData["key"].(string)
-    if !ok {
-        return "", fmt.Errorf("ключ задачи отсутствует в ответе JIRA")
-    }
-
-    return issueKey, nil
+	var issueData struct {
+		Key string `json:"key"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxWebhookBody)).Decode(&issueData); err != nil {
+		return "", fmt.Errorf("ошибка разбора JSON-ответа от JIRA: %w", err)
+	}
+	if issueData.Key == "" {
+		return "", fmt.Errorf("ключ задачи отсутствует в ответе JIRA")
+	}
+	return issueData.Key, nil
 }
 
-// Функция для извлечения имени пользователя из комментария
-func extractMentionedUser(commentBody string) string {
-    re := regexp.MustCompile(`~([a-zA-Z0-9_-]+)`)
-    matches := re.FindStringSubmatch(commentBody)
-    if len(matches) > 1 {
-        return matches[1]
-    }
-    return ""
+// Упоминание в JIRA: [~user] или ~user. В имени допустимы точки и @ (логины вида
+// имя.фамилия), но не в конце, чтобы не захватить точку в конце предложения.
+var mentionRe = regexp.MustCompile(`\[~([^\]\s]+)\]|~([A-Za-z_](?:[A-Za-z0-9_.@-]*[A-Za-z0-9_@])?)`)
+
+// Функция для извлечения имён пользователей из комментария: без повторов, в порядке появления.
+func extractMentionedUsers(commentBody string) []string {
+	var users []string
+	seen := map[string]bool{}
+	for _, m := range mentionRe.FindAllStringSubmatch(commentBody, -1) {
+		name := m[1]
+		if name == "" {
+			name = m[2]
+		}
+		key := strings.ToLower(name)
+		if name == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		users = append(users, name)
+	}
+	return users
+}
+
+func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func (a *app) authorized(r *http.Request) bool {
+	if a.cfg.WebhookSecret == "" {
+		return true
+	}
+	got := r.URL.Query().Get("token")
+	if got == "" {
+		got = r.Header.Get("X-Webhook-Token")
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(a.cfg.WebhookSecret)) == 1
 }
 
 // Обработка вебхука
-func handleWebhook(w http.ResponseWriter, r *http.Request) {
-    if r.Method != http.MethodPost {
-        http.Error(w, `{"error":"Метод не поддерживается"}`, http.StatusMethodNotAllowed)
-        return
-    }
+func (a *app) handleWebhook(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "Метод не поддерживается")
+		return
+	}
+	if !a.authorized(r) {
+		writeError(w, http.StatusUnauthorized, "Неверный или отсутствующий токен")
+		return
+	}
 
-    body, err := io.ReadAll(r.Body)
-    if err != nil {
-        http.Error(w, `{"error":"Ошибка чтения тела запроса"}`, http.StatusBadRequest)
-        return
-    }
+	var data webhookPayload
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxWebhookBody)).Decode(&data); err != nil {
+		writeError(w, http.StatusBadRequest, "Получены некорректные данные")
+		return
+	}
+	if data.Comment == nil {
+		writeError(w, http.StatusBadRequest, "Отсутствует или неверный формат поля 'comment'")
+		return
+	}
+	comment := data.Comment
+	if comment.Body == "" {
+		writeError(w, http.StatusBadRequest, "Отсутствует или неверный формат поля 'body' в 'comment'")
+		return
+	}
+	if comment.Author.Name == "" {
+		writeError(w, http.StatusBadRequest, "Отсутствует или неверный формат поля 'name' в 'author'")
+		return
+	}
 
-    var data map[string]interface{}
-    if err := json.Unmarshal(body, &data); err != nil {
-        http.Error(w, `{"error":"Получены некорректные данные"}`, http.StatusBadRequest)
-        return
-    }
+	mentioned := extractMentionedUsers(comment.Body)
+	if len(mentioned) == 0 {
+		writeError(w, http.StatusBadRequest, "Не найдено упомянутое имя пользователя в комментарии")
+		return
+	}
 
-    commentData, ok := data["comment"].(map[string]interface{})
-    if !ok {
-        http.Error(w, `{"error":"Отсутствует или неверный формат поля 'comment'"}`, http.StatusBadRequest)
-        return
-    }
+	// Ключ задачи есть в вебхуке не всегда (зависит от версии JIRA), тогда берём его из API.
+	var issueKey string
+	if data.Issue != nil && data.Issue.Key != "" {
+		issueKey = data.Issue.Key
+	} else {
+		if comment.Self == "" {
+			writeError(w, http.StatusBadRequest, "Отсутствует или неверный формат поля 'self' в 'comment'")
+			return
+		}
+		issueID, err := extractIssueID(comment.Self)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		issueKey, err = a.fetchIssueKey(issueID)
+		if err != nil {
+			log.Printf("Ошибка получения ключа задачи %s: %v", issueID, err)
+			writeError(w, http.StatusBadGateway, "Не удалось получить ключ задачи из JIRA")
+			return
+		}
+	}
 
-    commentURL, ok := commentData["self"].(string)
-    if !ok {
-        http.Error(w, `{"error":"Отсутствует или неверный формат поля 'self' в 'comment'"}`, http.StatusBadRequest)
-        return
-    }
+	content := fmt.Sprintf(
+		"**%s упомянул вас в комментарии к задаче** [%s](%s/browse/%s):\n\n%s",
+		comment.Author.Name,
+		issueKey,
+		a.cfg.JiraURL,
+		issueKey,
+		comment.Body,
+	)
 
-    issueID, err := extractIssueID(commentURL)
-    if err != nil {
-        http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusBadRequest)
-        return
-    }
+	var sent, failed []string
+	for _, user := range mentioned {
+		if strings.EqualFold(user, comment.Author.Name) {
+			continue // не уведомляем автора о самоупоминании
+		}
+		if err := a.sendToZulip(user, content); err != nil {
+			log.Printf("Не удалось отправить уведомление пользователю %s (%s): %v", user, issueKey, err)
+			failed = append(failed, user)
+		} else {
+			log.Printf("Уведомление пользователю %s отправлено (%s)", user, issueKey)
+			sent = append(sent, user)
+		}
+	}
 
-    issueKey, err := fetchIssueKey(issueID)
-    if err != nil {
-        http.Error(w, fmt.Sprintf(`{"error":"%s"}`, err.Error()), http.StatusInternalServerError)
-        return
-    }
-
-    commentBody, ok := commentData["body"].(string)
-    if !ok {
-        http.Error(w, `{"error":"Отсутствует или неверный формат поля 'body' в 'comment'"}`, http.StatusBadRequest)
-        return
-    }
-
-    authorData, ok := commentData["author"].(map[string]interface{})
-    if !ok {
-        http.Error(w, `{"error":"Отсутствует или неверный формат поля 'author' в 'comment'"}`, http.StatusBadRequest)
-        return
-    }
-
-    authorName, ok := authorData["name"].(string)
-    if !ok {
-        http.Error(w, `{"error":"Отсутствует или неверный формат поля 'name' в 'author'"}`, http.StatusBadRequest)
-        return
-    }
-
-    mentionedUser := extractMentionedUser(commentBody)
-    if mentionedUser == "" {
-        http.Error(w, `{"error":"Не найдено упомянутое имя пользователя в комментарии"}`, http.StatusBadRequest)
-        return
-    }
-
-    content := fmt.Sprintf(
-        "**%s упомянул вас в комментарие к задаче** [%s](https://jira.youorg.tld/browse/%s):\n\n%s",
-        authorName,
-        issueKey,
-        issueKey,
-        commentBody,
-    )
-
-    if sendToZulip(mentionedUser, content) {
-        w.WriteHeader(http.StatusOK)
-        w.Write([]byte(`{"status":"Сообщение отправлено в Zulip"}`))
-    } else {
-        http.Error(w, `{"error":"Не удалось отправить сообщение в Zulip"}`, http.StatusInternalServerError)
-    }
+	switch {
+	case len(sent) == 0 && len(failed) == 0:
+		writeJSON(w, http.StatusOK, map[string]interface{}{"status": "Нет получателей, кроме автора комментария"})
+	case len(sent) == 0:
+		writeJSON(w, http.StatusBadGateway, map[string]interface{}{"error": "Не удалось отправить сообщение в Zulip", "failed": failed})
+	default:
+		writeJSON(w, http.StatusOK, map[string]interface{}{"status": "Сообщение отправлено в Zulip", "sent": sent, "failed": failed})
+	}
 }
 
 func main() {
-    http.HandleFunc("/api", handleWebhook)
+	cfg, err := loadConfig()
+	if err != nil {
+		log.Fatalf("Ошибка конфигурации: %v\n", err)
+	}
+	if cfg.WebhookSecret == "" {
+		log.Printf("ВНИМАНИЕ: WEBHOOK_SECRET не задан, вебхук доступен без аутентификации\n")
+	}
 
-    port := "5000"
-    log.Printf("Автор: den@gontsov.net \n")
-    log.Printf("Дополнительная информация и использование: https://github.com/DenGontsov/jira2zulip-pm-adapter \n")
-    log.Printf("Сервер запущен на порту %s...\n", port)
-    if err := http.ListenAndServe(":"+port, nil); err != nil {
-        log.Fatalf("Ошибка запуска сервера: %v\n", err)
-    }
+	a := &app{cfg: cfg, client: &http.Client{Timeout: 15 * time.Second}}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api", a.handleWebhook)
+
+	srv := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	log.Printf("Автор: den@gontsov.net \n")
+	log.Printf("Дополнительная информация и использование: https://github.com/DenGontsov/jira2zulip-pm-adapter \n")
+	log.Printf("Сервер запущен на %s...\n", cfg.ListenAddr)
+	if err := srv.ListenAndServe(); err != nil {
+		log.Fatalf("Ошибка запуска сервера: %v\n", err)
+	}
 }
